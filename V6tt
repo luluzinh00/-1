@@ -962,17 +962,22 @@ safeRun(function()
 	end)
 end)
 
--- ===================== VELOCIDADE (velocity override - base Dandy's World) =====================
+-- ===================== VELOCIDADE (tpwalk via RenderStepped + anti-rubber-band) =====================
 safeRun(function()
 	local speedEnabled = false
 	local currentSpeed = 16
 	local appliedSpeed = 16
 	local DEFAULT_SPEED = 16
-	local MAX_SPEED = 40
+	local MAX_SPEED = 50
 	local RAMP_STEP = 1.5
-	local JITTER_RANGE = 3
 	local idleTimer = 0
 	local IDLE_THRESHOLD = 0.5
+
+	-- Anti-rubber-band
+	local lastPos = nil
+	local lastCFrame = nil
+	local lastMoveDir = nil
+	local rbCooldown = 0
 
 	local function getHumanoid()
 		local c = player.Character
@@ -1042,12 +1047,20 @@ safeRun(function()
 			speedToggle.Text = "Velocidade: ON"
 			speedToggle.BackgroundColor3 = GREEN_ON
 			speedLabel.Text = "Velocidade: " .. math.floor(currentSpeed)
+			lastPos = nil
+			lastCFrame = nil
+			lastMoveDir = nil
+			rbCooldown = 0
 		else
 			speedToggle.Text = "Velocidade: OFF"
 			speedToggle.BackgroundColor3 = RED_OFF
 			currentSpeed = DEFAULT_SPEED
 			appliedSpeed = DEFAULT_SPEED
 			idleTimer = 0
+			lastPos = nil
+			lastCFrame = nil
+			lastMoveDir = nil
+			rbCooldown = 0
 		end
 	end)
 
@@ -1055,9 +1068,13 @@ safeRun(function()
 		local h = c:WaitForChild("Humanoid")
 		appliedSpeed = DEFAULT_SPEED
 		idleTimer = 0
+		lastPos = nil
+		lastCFrame = nil
+		lastMoveDir = nil
 	end)
 
-	RunService.Heartbeat:Connect(function(dt)
+	-- ✅ TPWALK via RenderStepped (técnica dos scripts de Dandy's World)
+	RunService.RenderStepped:Connect(function(dt)
 		if not speedLabel.Parent then return end
 		local h = getHumanoid()
 		if not h then return end
@@ -1069,10 +1086,36 @@ safeRun(function()
 			local realSpeed = math.floor(h.WalkSpeed + 0.5)
 			local newText = "Velocidade: " .. realSpeed
 			if speedLabel.Text ~= newText then speedLabel.Text = newText end
+			lastPos = nil
+			lastCFrame = nil
+			lastMoveDir = nil
 			return
 		end
 
-		-- ✅ VELOCITY OVERRIDE (técnica dos hubs de Dandy's World)
+		-- ✅ ANTI-RUBBERBAND: detecta se o servidor puxou o personagem para trás
+		if rbCooldown > 0 then
+			rbCooldown = rbCooldown - dt
+		elseif lastPos and lastMoveDir then
+			local disp = root.Position - lastPos
+			local moved = disp.Magnitude
+			local expectedMax = math.max(appliedSpeed, DEFAULT_SPEED) * dt * 2 + 3
+
+			if moved > expectedMax and moved > 0.1 then
+				local dot = disp.Unit:Dot(lastMoveDir)
+				if dot < -0.3 then
+					-- Rubber-band detectado! Restaura a posição
+					if lastCFrame then
+						root.CFrame = lastCFrame
+					end
+					rbCooldown = 0.1
+					lastPos = root.Position
+					lastCFrame = root.CFrame
+					return
+				end
+			end
+		end
+
+		-- ✅ TPWALK: move suavemente na direção do movimento
 		local moveDir = h.MoveDirection
 		if moveDir.Magnitude > 0.1 then
 			idleTimer = 0
@@ -1081,17 +1124,16 @@ safeRun(function()
 			elseif appliedSpeed > currentSpeed then
 				appliedSpeed = math.max(currentSpeed, appliedSpeed - RAMP_STEP)
 			end
-			local jitter = math.random(-JITTER_RANGE, JITTER_RANGE)
+
+			local jitter = (math.random() - 0.5) * 1.5
 			local finalSpeed = math.max(DEFAULT_SPEED, appliedSpeed + jitter)
 
-			local desiredVel = Vector3.new(
-				moveDir.X * finalSpeed,
-				root.AssemblyLinearVelocity.Y,
-				moveDir.Z * finalSpeed
-			)
-			root.AssemblyLinearVelocity = desiredVel
+			local deltaMove = moveDir.Unit * finalSpeed * dt
+			root.CFrame = root.CFrame + deltaMove
+			lastMoveDir = moveDir.Unit
 
-			if h.WalkSpeed > 16 then
+			-- Mantém WalkSpeed em 16 para o servidor não detectar
+			if h.WalkSpeed ~= 16 then
 				h.WalkSpeed = 16
 			end
 		else
@@ -1101,7 +1143,11 @@ safeRun(function()
 					appliedSpeed = math.max(DEFAULT_SPEED, appliedSpeed - RAMP_STEP * 2)
 				end
 			end
+			lastMoveDir = nil
 		end
+
+		lastPos = root.Position
+		lastCFrame = root.CFrame
 
 		local newText = "Velocidade: " .. math.floor(currentSpeed)
 		if speedLabel.Text ~= newText then speedLabel.Text = newText end
@@ -2363,7 +2409,7 @@ safeRun(function()
 	end)
 end)
 
--- ================= BOTÃO "TESTE" (chão rosa que segue o personagem Y dinamicamente) =================
+-- ================= BOTÃO "TESTE" (chão rosa que sobe 10 studs e segue X/Z) =================
 safeRun(function()
 	local testEnabled = false
 	local testPlatform = nil
@@ -2371,10 +2417,9 @@ safeRun(function()
 
 	local PLATFORM_SIZE         = Vector3.new(6, 1, 6)
 	local MAX_HEIGHT            = 10
+	local RISE_SPEED            = 10
 	local PINK_COLOR            = Color3.fromRGB(255, 105, 180)
 	local PLATFORM_TRANSPARENCY = 0.75
-	local Y_OFFSET              = 3
-	local FOLLOW_SMOOTH         = 8
 
 	local function createTestPlatform()
 		local char = player.Character
@@ -2390,12 +2435,13 @@ safeRun(function()
 		p.Material = Enum.Material.SmoothPlastic
 		p.Color = PINK_COLOR
 		p.Parent = workspace
-		p.CFrame = CFrame.new(root.Position - Vector3.new(0, Y_OFFSET, 0))
+		p.CFrame = CFrame.new(root.Position - Vector3.new(0, 3, 0))
 
 		testPlatform = p
 
+		-- ✅ Altura fixa: sobe até 10 studs acima da posição inicial e fica lá
 		local startY = p.Position.Y
-		local maxY = startY + MAX_HEIGHT
+		local targetY = startY + MAX_HEIGHT
 		local currentY = startY
 
 		testConn = RunService.Heartbeat:Connect(function(dt)
@@ -2404,18 +2450,12 @@ safeRun(function()
 			local r = char2 and char2:FindFirstChild("HumanoidRootPart")
 			if not r then return end
 
-			-- ✅ Segue o Y do personagem dinamicamente (offset -3)
-			local targetY = r.Position.Y - Y_OFFSET
-			-- ✅ Capado em MAX_HEIGHT acima da posição inicial
-			if targetY > maxY then
-				targetY = maxY
+			-- Sobe até a altura fixa (não segue o Y do personagem)
+			if currentY < targetY then
+				currentY = math.min(targetY, currentY + RISE_SPEED * dt)
 			end
 
-			-- ✅ Follow suave (interpolação exponencial)
-			local alpha = 1 - math.exp(-FOLLOW_SMOOTH * dt)
-			currentY = currentY + (targetY - currentY) * alpha
-
-			-- ✅ Segue X/Z do personagem
+			-- Segue o personagem em X/Z, mantém Y fixo no currentY
 			testPlatform.CFrame = CFrame.new(r.Position.X, currentY, r.Position.Z)
 		end)
 	end
